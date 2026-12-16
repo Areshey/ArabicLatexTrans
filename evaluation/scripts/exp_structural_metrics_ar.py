@@ -1,8 +1,9 @@
 """
 Structural preservation metrics for ArabicLaTeXTrans outputs.
 
-Reads output folders that were already translated and compiled, and calculates:
-  1. CSR                  = papers with a non-empty ar_<id>.pdf / all papers * 100
+Evaluates papers listed in the predefined Excel dataset and calculates
+overall and domain-level metrics:
+  1. CSR                  = papers with a final ar_<id>.pdf / all papers * 100
   2. Average Log Errors   = log lines containing "Error"   / successful papers
   3. Average Log Warnings = log lines containing "Warning" / successful papers
 
@@ -15,17 +16,21 @@ Which log is used:
 
 Missing logs: a successful paper with no log is noted and left out of the
 two averages (not counted as zero).
+
+
+Run from the repository root:
+    python evaluation/scripts/exp_structural_metrics_ar.py
 """
 
 import os
-
-from openpyxl import Workbook
+from openpyxl import Workbook, load_workbook
 
 # ---------------------------------------------------------------------------
-# Settings: change these two paths if needed
+# Settings
 # ---------------------------------------------------------------------------
-ROOT = "evaluation/data/12_Papers"                          # folder with the ar_* folders
-OUTPUT = "evaluation/data/structural_metrics_12papers.xlsx"  # Excel file to write
+PAPER_LIST = "evaluation/data/100paper.xlsx"
+ROOT = "evaluation/data/100_papers/outputs"  # Contains ar_* folders
+OUTPUT = "evaluation/results/structural_metrics_100papers.xlsx"
 
 # Where to look for the compile log, in this order.
 # build_lualatex first: LuaLaTeX is the last compile attempt (it only runs
@@ -34,12 +39,30 @@ BUILD_FOLDERS = ["build_lualatex", "build_xelatex"]
 
 
 # ---------------------------------------------------------------------------
-# Step 1: find the files for one paper
+# Step 1: Load paper domains
+# ---------------------------------------------------------------------------
+def load_domains(excel_path):
+    """Map each paper ID to its research domain using the Excel sheet names."""
+    domains = {}
+    wb = load_workbook(excel_path, read_only=True, data_only=True)
+
+    for sheet in wb.worksheets:
+        for row in sheet.iter_rows(min_row=2, values_only=True):
+            if row[1] is not None:
+                paper_id = str(row[1]).strip()
+                domains[paper_id] = sheet.title
+
+    wb.close()
+    return domains
+
+
+# ---------------------------------------------------------------------------
+# Step 2: Locate the final PDF and compilation log
 # ---------------------------------------------------------------------------
 def find_pdf(paper_folder, paper_id):
-    """Return True if the final Arabic PDF ar_<paper_id>.pdf exists and is not empty."""
+    """Return True if the final Arabic PDF ar_<paper_id>.pdf exists."""
     pdf_path = os.path.join(paper_folder, f"ar_{paper_id}.pdf")
-    return os.path.isfile(pdf_path) and os.path.getsize(pdf_path) > 0
+    return os.path.isfile(pdf_path)
 
 
 def find_log(paper_folder, paper_id):
@@ -54,7 +77,7 @@ def find_log(paper_folder, paper_id):
 
 
 # ---------------------------------------------------------------------------
-# Step 2: count errors and warnings in one log
+# Step 3: Count log errors and warnings
 # ---------------------------------------------------------------------------
 def count_lines(log_path):
     """Return (errors, warnings, messages). messages = [(type, line_no, text)]."""
@@ -71,24 +94,28 @@ def count_lines(log_path):
 
 
 # ---------------------------------------------------------------------------
-# Step 3: evaluate all papers and calculate the metrics
+# Step 4: Evaluate individual papers
 # ---------------------------------------------------------------------------
-def evaluate(root):
-    """Return one result dict per ar_* folder in root."""
+def evaluate(root, domains):
+    """Return one result dict per paper listed in the evaluation dataset."""
     results = []
-    for folder in sorted(os.listdir(root)):
-        paper_folder = os.path.join(root, folder)
-        if not (folder.startswith("ar_") and os.path.isdir(paper_folder)):
-            continue
 
-        paper_id = folder[3:]                       # 'ar_2106.08364' -> '2106.08364'
+    for paper_id, domain in sorted(domains.items()):
+        paper_folder = os.path.join(root, f"ar_{paper_id}")
         log_path = find_log(paper_folder, paper_id)
-        note = "" if log_path else "No log found"
+
+        if not os.path.isdir(paper_folder):
+            note = "No output folder found"
+        elif not log_path:
+            note = "No log found"
+        else:
+            note = ""
 
         result = {
             "paper_id": paper_id,
+            "domain": domain,
             "has_pdf": find_pdf(paper_folder, paper_id),
-            "errors": None,                         # stays None if there is no log
+            "errors": None,
             "warnings": None,
             "log_path": "",
             "note": note,
@@ -102,9 +129,13 @@ def evaluate(root):
     return results
 
 
+# ---------------------------------------------------------------------------
+# Step 5: Calculate overall and domain-level metrics
+# ---------------------------------------------------------------------------
 def summarize(results):
     """Return the summary numbers. Averages use successful papers that have a log."""
     successful = [r for r in results if r["has_pdf"]]
+    # Exclude successful papers without logs from the two log averages.
     counted = [r for r in successful if r["errors"] is not None]
 
     def average(key):
@@ -118,11 +149,25 @@ def summarize(results):
         "avg_warnings": average("warnings"),
     }
 
+def summarize_by_domain(results):
+    """Apply the same summary metrics separately to each research domain."""
+    domain_summaries = {}
+
+    for domain in ["CS", "Physics", "Maths"]:
+        domain_results = [
+            r for r in results if r["domain"] == domain
+        ]
+
+        domain_summaries[domain] = summarize(domain_results)
+
+    return domain_summaries
+
 
 # ---------------------------------------------------------------------------
-# Step 4: save the results to Excel
+# Step 6: Save results to Excel
 # ---------------------------------------------------------------------------
-def save_excel(results, summary, out_path):
+def save_excel(results, summary, domain_summaries, out_path):
+    """Export summary metrics, per-paper results, and counted log messages."""
     wb = Workbook()
 
     # Sheet 1: Summary
@@ -139,14 +184,36 @@ def save_excel(results, summary, out_path):
     for row in rows:
         sheet.append(row)
 
-    # Sheet 2: Per-paper results
+    # Sheet 2: Summary by Domain
+    sheet = wb.create_sheet("Summary by Domain")
+
+    sheet.append(["Metric", "Overall", "CS", "Physics", "Maths"])
+
+    metrics = [
+        ("Papers evaluated", "papers"),
+        ("Papers with final Arabic PDF", "successful"),
+        ("CSR (%)", "csr"),
+        ("Average Log Errors", "avg_errors"),
+        ("Average Log Warnings", "avg_warnings")
+    ]
+
+    for label, key in metrics:
+        sheet.append([
+            label,
+            round(summary[key], 2),
+            round(domain_summaries["CS"][key], 2),
+            round(domain_summaries["Physics"][key], 2),
+            round(domain_summaries["Maths"][key], 2)
+        ])
+
+    # Sheet 3: Per-paper results
     sheet = wb.create_sheet("Per-paper results")
-    sheet.append(["Paper ID", "Final Arabic PDF", "Errors", "Warnings", "Log path", "Note"])
+    sheet.append(["Domain", "Paper ID", "Final Arabic PDF", "Errors", "Warnings", "Log path", "Note"])
     for r in results:
-        sheet.append([r["paper_id"], "Yes" if r["has_pdf"] else "No",
+        sheet.append([r["domain"], r["paper_id"], "Yes" if r["has_pdf"] else "No",
                       r["errors"], r["warnings"], r["log_path"], r["note"]])
 
-    # Sheet 3: every counted line
+    # Sheet 4: Messages
     sheet = wb.create_sheet("Messages")
     sheet.append(["Paper ID", "Final Arabic PDF", "Type", "Log line", "Message"])
     for r in results:
@@ -158,23 +225,32 @@ def save_excel(results, summary, out_path):
 
 
 # ---------------------------------------------------------------------------
-# Main: run all steps and print the results
+# Main: Evaluate, summarize, and export results
 # ---------------------------------------------------------------------------
-results = evaluate(ROOT)
-'''
-for r in results:
-    print(r["paper_id"], "PDF" if r["has_pdf"] else "NO PDF",
-          "errors:", r["errors"], "warnings:", r["warnings"], r["note"])
-'''
+domains = load_domains(PAPER_LIST)
 
+results = evaluate(ROOT, domains)
 
 summary = summarize(results)
-print()
+domain_summaries = summarize_by_domain(results)
+
+print("\nOverall Results")
 print(f"Papers evaluated     : {summary['papers']}")
 print(f"Papers with PDF      : {summary['successful']}")
 print(f"CSR                  : {summary['csr']:.1f}%")
 print(f"Average Log Errors   : {summary['avg_errors']:.2f}")
 print(f"Average Log Warnings : {summary['avg_warnings']:.2f}")
 
-save_excel(results, summary, OUTPUT)
-print(f"Excel saved to       : {OUTPUT}")
+for domain, s in domain_summaries.items():
+    print(f"\n{domain} Results")
+    print(f"Papers evaluated     : {s['papers']}")
+    print(f"Papers with PDF      : {s['successful']}")
+    print(f"CSR                  : {s['csr']:.1f}%")
+    print(f"Average Log Errors   : {s['avg_errors']:.2f}")
+    print(f"Average Log Warnings : {s['avg_warnings']:.2f}")
+
+os.makedirs(os.path.dirname(OUTPUT), exist_ok=True)
+
+save_excel(results, summary, domain_summaries, OUTPUT)
+
+print(f"\nExcel saved to       : {OUTPUT}")
